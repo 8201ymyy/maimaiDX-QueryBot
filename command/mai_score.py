@@ -1417,10 +1417,17 @@ async def _today_gain_recommend(event: MessageEvent):
             reply_message=True,
         )
         return
-    await _finish_score(today_gain_recommend, generate_today_gain_recommendation_image(qqid), qqid,
+    result = await generate_today_gain_recommendation_image(qqid)
+    if isinstance(result, str):
+        await today_gain_recommend.finish(result, reply_message=True)
+        return
+    
+    async def _image_coro():
+        return result
+    
+    await _finish_score(today_gain_recommend, _image_coro(), qqid,
         billing_qqid=event.user_id,
     )
-
 
 @floor_query.handle()
 async def _floor_query(
