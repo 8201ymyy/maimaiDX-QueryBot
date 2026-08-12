@@ -32,9 +32,7 @@ from ..libraries.maimaidx_platform import (
     recall_message,
     use_qq_mode,
 )
-from ..libraries.maimaidx_qq_bind import qq_bind_db
 from nonebot.adapters.qq.message import Message as QQMessage
-
 from nonebot.adapters.qq.message import MessageSegment as QQSeg
 from nonebot.adapters.qq.models import (
     Action,
@@ -45,8 +43,9 @@ from nonebot.adapters.qq.models import (
     Permission,
     RenderData,
 )
-from ..libraries.maimaidx_break import break_db
+from ..libraries.maimaidx_qq_bind import qq_bind_db
 from ..libraries.maimaidx_qq_member_registry import qq_member_registry, record_from_event
+from ..libraries.maimaidx_break import break_db
 
 qbind_cmd = on_command(
     'qbind',
@@ -212,7 +211,7 @@ def _oauth_success_payload(
         ]
     )
    keyboard = _build_welcome_keyboard()
-return QQMessage(
+   return QQMessage(
     [
         QQSeg.markdown('\n'.join(lines)),
         QQSeg.keyboard(keyboard),
@@ -275,7 +274,7 @@ async def _complete_oauth_paste(
 
     try:
         profile = await complete_forum_login(pid, payload)
-             legacy_qq = profile.get('legacy_qq')
+        legacy_qq = profile.get('legacy_qq')
         if legacy_qq:
             break_db.add_balance(int(legacy_qq), 3, '新用户论坛绑定奖励')
     except ForumOAuthError as exc:
