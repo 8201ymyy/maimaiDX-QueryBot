@@ -210,7 +210,7 @@ def _oauth_success_payload(
             '要开始了哟~已为您发放3个BREAK喵',
         ]
     )
-      keyboard = _build_welcome_keyboard()
+    keyboard = _build_welcome_keyboard()
     return QQMessage(
         [
             QQSeg.markdown('\n'.join(lines)),
