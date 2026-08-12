@@ -3084,32 +3084,14 @@ def format_break_insufficient_message(
     checked = break_db.is_checked_in_today(qqid) if qqid else False
     lines = [f'❌ BREAK 不足（需要 {required}，当前 {current}）']
     if checked:
-        lines.append('今日已签到，请明天再试。')
+        lines.append('今日已签到，也可发「今日舞萌」攒 BREAK~')
     else:
-        lines.append('发送「AWMC签到」获取 BREAK；每日首次查分免费哦~')
+        lines.append('发送「签到」或「今日舞萌」获取 BREAK；每日首次查分免费哦~')
     store_url = (getattr(maiconfig, 'maimaidx_store_url', '') or '').strip()
     if store_url:
         lines.append(f'🛒 也可前往卡密商店购买：{store_url}')
-    guide_url = (getattr(maiconfig, 'maimaidx_break_guide_url', '') or '').strip()
-    if guide_url:
-        lines.append(f'![BREAK 获取指引]({guide_url})')
-    raw_en = str(break_db.get_config('free_window_enabled', '0') or '0').strip().lower()
-    free_hint = ''
-    if raw_en in {'1', 'true', 'yes', 'on', '开', '开启'}:
-        raw_hours = str(break_db.get_config('free_window_hours', '') or '').strip()
-        parts = [p.strip() for p in raw_hours.split(',') if p.strip()]
-        if len(parts) == 2:
-            try:
-                s = int(parts[0])
-                e = int(parts[1])
-                if 0 <= s <= 23 and 1 <= e <= 24 and s < e:
-                    free_hint = f'🕐 限时免费时段：每天 {s}:00~{e}:00 全功能免费，记得来薅羊毛~'
-            except (TypeError, ValueError):
-                pass
-    if free_hint:
-        lines.append(free_hint)
+    lines.append('来二群（993795066）玩小游戏赚BREAK喵呜~')
     return '\n'.join(lines)
-
 
 
 def _config_int(key: str, default: int) -> int:
