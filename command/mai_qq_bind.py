@@ -9,10 +9,22 @@ from typing import Optional
 from nonebot import on_command, on_message
 from nonebot.adapters import Bot
 from nonebot.adapters.onebot.v11 import Message, MessageEvent
+from nonebot.adapters.qq.message import Message as QQMessage
+from nonebot.adapters.qq.message import MessageSegment as QQSeg
+from nonebot.adapters.qq.models import (
+    Action,
+    Button,
+    InlineKeyboard,
+    InlineKeyboardRow,
+    MessageKeyboard,
+    Permission,
+    RenderData,
+)
 from nonebot.exception import FinishedException
 from nonebot.params import CommandArg
 from nonebot.rule import Rule
 
+from ..libraries.maimaidx_break import break_db
 from ..libraries.maimaidx_bot_admin import PLUGIN_ADMIN_ONLY, is_plugin_admin
 from ..libraries.maimaidx_forum_auth import (
     ForumOAuthError,
@@ -32,20 +44,8 @@ from ..libraries.maimaidx_platform import (
     recall_message,
     use_qq_mode,
 )
-from nonebot.adapters.qq.message import Message as QQMessage
-from nonebot.adapters.qq.message import MessageSegment as QQSeg
-from nonebot.adapters.qq.models import (
-    Action,
-    Button,
-    InlineKeyboard,
-    InlineKeyboardRow,
-    MessageKeyboard,
-    Permission,
-    RenderData,
-)
 from ..libraries.maimaidx_qq_bind import qq_bind_db
 from ..libraries.maimaidx_qq_member_registry import qq_member_registry, record_from_event
-from ..libraries.maimaidx_break import break_db
 
 qbind_cmd = on_command(
     'qbind',
@@ -164,7 +164,7 @@ def _normalize_oauth_paste(raw: str) -> str:
     return value
 
 
-def _oauth_success_text(profile: dict) -> str:
+def _oauth_success_text(profile: dict, *, reward_awarded: bool = False) -> str:
     qq = profile.get('legacy_qq') or ''
     lines = [
         f"论坛 OAuth 绑定成功：{profile.get('username') or profile.get('xf_user_id')}",
@@ -172,6 +172,8 @@ def _oauth_success_text(profile: dict) -> str:
         f'查分 QQ：{qq}',
         '现在可以直接使用签到、查分、B50 等账号功能。',
     ]
+    if reward_awarded:
+        lines.append('首次绑定奖励：已发放 3 BREAK。')
     return '\n'.join(lines)
 
 
@@ -188,10 +190,13 @@ def _oauth_success_payload(
     event: MessageEvent,
     *,
     prefix: str = '',
+    reward_awarded: bool = False,
 ):
     """Render the OAuth receipt as native QQ Markdown when available."""
     if not use_qq_mode(event):
-        return prefix + _oauth_success_text(profile)
+        return prefix + _oauth_success_text(
+            profile, reward_awarded=reward_awarded
+        )
 
     name = _escape_markdown_value(profile.get('username') or profile.get('xf_user_id'))
     email = _escape_markdown_value(profile.get('email'))
@@ -207,9 +212,10 @@ def _oauth_success_payload(
             f'- **查分 QQ**：{qq}',
             '',
             '现在可以直接使用签到、查分、B50 等账号功能。',
-            '要开始了哟~已为您发放3个BREAK喵',
         ]
     )
+    if reward_awarded:
+        lines.append('要开始了哟～首次绑定奖励已发放 **3 BREAK** 喵！')
     keyboard = _build_welcome_keyboard()
     return QQMessage(
         [
@@ -276,8 +282,15 @@ async def _complete_oauth_paste(
     try:
         profile = await complete_forum_login(pid, payload)
         legacy_qq = profile.get('legacy_qq')
+        reward_awarded = False
         if legacy_qq:
-            break_db.add_balance(int(legacy_qq), 3, '新用户论坛绑定奖励')
+            reward_awarded = break_db.claim_once_reward(
+                int(legacy_qq),
+                'forum_bind_welcome',
+                3,
+                reason='forum_bind_welcome',
+                meta={'platform_id': pid},
+            ).awarded
     except ForumOAuthError as exc:
         warn = '' if user_recalled else f'{_RECALL_USER_WARN(event)}\n'
         await plugin_finish(matcher, warn + str(exc), event=event)
@@ -297,7 +310,12 @@ async def _complete_oauth_paste(
     prefix = ('\n'.join(warnings) + '\n') if warnings else ''
     await plugin_finish(
         matcher,
-        _oauth_success_payload(profile, event, prefix=prefix),
+        _oauth_success_payload(
+            profile,
+            event,
+            prefix=prefix,
+            reward_awarded=reward_awarded,
+        ),
         event=event,
     )
 
@@ -481,7 +499,7 @@ def _build_welcome_keyboard() -> MessageKeyboard:
         ('今日舞萌', '今日舞萌'),
         ('锐评一下', '锐评一下'),
         ('吃分推荐', '吃分推荐'),
-        ('我要上分', '我要上分'),
+        ('我要上分', 'mai什么推分'),
         ('周报（需开启数据储存）', '周报'),
     ]
     buttons = [

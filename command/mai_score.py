@@ -267,6 +267,7 @@ async def _finish_score(
     username: Optional[str] = None,
     forced_source: Optional[str] = None,
     unsupported_feature: Optional[str] = None,
+    feature_charge: Optional[str] = None,
     service_name: Optional[str] = None,
     service_cost: int = 0,
 ):
@@ -302,6 +303,7 @@ async def _finish_score(
         result, total = await run_timed(
             coro,
             billing_qqid=payer,
+            feature_charge=feature_charge,
             render_charge=True,
         )
     except BreakInsufficientError as e:
@@ -1244,7 +1246,7 @@ async def _disable_data_storage(event: MessageEvent):
 async def _store_data_now(event: MessageEvent):
     """立即存储数据：手动触发成绩存储"""
     qqid = resolve_score_qqid(event)
-    
+
     # 检查是否已开启存储
     if not data_storage.is_enabled(qqid):
         await store_data_now.finish(
@@ -1253,7 +1255,7 @@ async def _store_data_now(event: MessageEvent):
             reply_message=True
         )
         return
-    
+
     if not bool(getattr(maiconfig, 'maimaidx_compact_messages', True)):
         await store_data_now.send('正在获取并存储你的成绩数据，请稍候...', reply_message=True)
     
@@ -1475,13 +1477,19 @@ async def _today_gain_recommend(event: MessageEvent):
     if isinstance(result, str):
         await today_gain_recommend.finish(result, reply_message=True)
         return
-    
+
     async def _image_coro():
         return result
-    
-    await _finish_score(today_gain_recommend, _image_coro(), qqid,
-        billing_qqid=event.user_id,
+
+    await _finish_score(
+        today_gain_recommend,
+        _image_coro(),
+        qqid,
+        billing_qqid=billing_user_id(event),
+        billing_event=event,
+        feature_charge='today_gain_recommend',
     )
+
 
 @floor_query.handle()
 async def _floor_query(
