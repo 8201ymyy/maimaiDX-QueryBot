@@ -33,6 +33,19 @@ from ..libraries.maimaidx_platform import (
     use_qq_mode,
 )
 from ..libraries.maimaidx_qq_bind import qq_bind_db
+from nonebot.adapters.qq.message import Message as QQMessage
+
+from nonebot.adapters.qq.message import MessageSegment as QQSeg
+from nonebot.adapters.qq.models import (
+    Action,
+    Button,
+    InlineKeyboard,
+    InlineKeyboardRow,
+    MessageKeyboard,
+    Permission,
+    RenderData,
+)
+from ..libraries.maimaidx_break import break_db
 from ..libraries.maimaidx_qq_member_registry import qq_member_registry, record_from_event
 
 qbind_cmd = on_command(
@@ -195,9 +208,17 @@ def _oauth_success_payload(
             f'- **查分 QQ**：{qq}',
             '',
             '现在可以直接使用签到、查分、B50 等账号功能。',
+            '要开始了哟~已为您发放3个BREAK喵',
         ]
     )
-    return build_markdown_message('\n'.join(lines), event=event)
+   keyboard = _build_welcome_keyboard()
+return QQMessage(
+    [
+        QQSeg.markdown('\n'.join(lines)),
+        QQSeg.keyboard(keyboard),
+    ]
+)
+
 
 
 def _track_oauth_message(platform_id: str, *message_ids: object) -> None:
@@ -254,6 +275,9 @@ async def _complete_oauth_paste(
 
     try:
         profile = await complete_forum_login(pid, payload)
+             legacy_qq = profile.get('legacy_qq')
+        if legacy_qq:
+            break_db.add_balance(int(legacy_qq), 3, '新用户论坛绑定奖励')
     except ForumOAuthError as exc:
         warn = '' if user_recalled else f'{_RECALL_USER_WARN(event)}\n'
         await plugin_finish(matcher, warn + str(exc), event=event)
@@ -448,3 +472,45 @@ async def _(event: MessageEvent):
         lines.append(f"{r['member_id']} | {r['member_role']} | 最近 {ts} | ×{r['seen_count']}")
     lines.append('\n说明：官方 QQ 公域群无法一次性拉取全员，只能积累事件中的 openid。')
     await plugin_finish(group_member_list, '\n'.join(lines), event=event)
+
+
+def _build_welcome_keyboard() -> MessageKeyboard:
+    """绑定成功后显示的快捷按钮。"""
+    action_buttons = [
+        ('签到', '签到'),
+        ('今日舞萌', '今日舞萌'),
+        ('锐评一下', '锐评一下'),
+        ('吃分推荐', '吃分推荐'),
+        ('我要上分', '我要上分'),
+        ('周报（需开启数据储存）', '周报'),
+    ]
+    buttons = [
+        Button(
+            id=f'welcome-action-{idx}',
+            render_data=RenderData(label=label, visited_label=label, style=1),
+            action=Action(
+                type=2,
+                permission=Permission(type=2),
+                data=cmd,
+                enter=True,
+                reply=False,
+            ),
+        )
+        for idx, (label, cmd) in enumerate(action_buttons, 1)
+    ]
+    buttons.append(
+        Button(
+            id='welcome-help-link',
+            render_data=RenderData(label='帮助', visited_label='帮助', style=1),
+            action=Action(
+                type=0,
+                permission=Permission(type=2),
+                data='https://wiki.awmc.team/guide/bot/intro',
+            ),
+        )
+    )
+    rows = [
+        InlineKeyboardRow(buttons=buttons[start : start + 5])
+        for start in range(0, len(buttons), 5)
+    ]
+    return MessageKeyboard(content=InlineKeyboard(rows=rows))
