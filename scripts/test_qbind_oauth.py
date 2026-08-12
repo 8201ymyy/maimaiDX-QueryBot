@@ -23,7 +23,7 @@ assert "_oauth_success_payload" in qq_bind
 assert "_build_welcome_keyboard" in qq_bind
 assert "claim_once_reward" in qq_bind
 assert "'mai什么推分'" in qq_bind
-assert "feature_charge='today_gain_recommend'" in (
+assert "settle_feature_if_uncharged" in (
     ROOT / "command" / "mai_score.py"
 ).read_text(encoding="utf-8")
 assert "build_markdown_message" in qq_bind

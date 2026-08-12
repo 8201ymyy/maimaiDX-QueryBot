@@ -267,7 +267,6 @@ async def _finish_score(
     username: Optional[str] = None,
     forced_source: Optional[str] = None,
     unsupported_feature: Optional[str] = None,
-    feature_charge: Optional[str] = None,
     service_name: Optional[str] = None,
     service_cost: int = 0,
 ):
@@ -303,7 +302,6 @@ async def _finish_score(
         result, total = await run_timed(
             coro,
             billing_qqid=payer,
-            feature_charge=feature_charge,
             render_charge=True,
         )
     except BreakInsufficientError as e:
@@ -1479,6 +1477,11 @@ async def _today_gain_recommend(event: MessageEvent):
         return
 
     async def _image_coro():
+        from ..libraries.maimaidx_break import settle_feature_if_uncharged
+
+        settle_feature_if_uncharged(
+            billing_user_id(event), 'today_gain_recommend'
+        )
         return result
 
     await _finish_score(
@@ -1487,7 +1490,6 @@ async def _today_gain_recommend(event: MessageEvent):
         qqid,
         billing_qqid=billing_user_id(event),
         billing_event=event,
-        feature_charge='today_gain_recommend',
     )
 
 
