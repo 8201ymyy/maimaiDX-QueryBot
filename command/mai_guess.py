@@ -63,6 +63,7 @@ from ..libraries.maimaidx_model import (
 )
 from ..libraries.maimaidx_guess_rating import (
     DEFAULT_DURATION,
+    MIN_DURATION,
     RATING_DIFFICULTIES,
     format_reward_text,
     pick_random_candidate,
@@ -87,9 +88,12 @@ from ..libraries.maimaidx_guess_duel_image import duel_image_segment
 from ..libraries.maimaidx_guess_20q import (
     TWENTYQ_COUNTDOWN,
     TWENTYQ_DURATION,
+    TWENTYQ_GUESS_WINDOW,
+    TWENTYQ_IDLE_TIMEOUT,
     TWENTYQ_MAX_QUESTIONS,
     twentyq_base_points,
     twentyq_guess,
+    _qa_display_info,
 )
 from ..libraries.maimaidx_music_info import *
 from ..libraries.maimaidx_platform import (
@@ -301,6 +305,13 @@ guess_20q_reset = on_command(
     block=True,
     rule=GROUP_MESSAGE,
 )
+guess_20q_list = on_command(
+    '查看提问列表',
+    aliases={'查看已有信息', '提问列表', '20问进度', '我问已有信息'},
+    priority=4,
+    block=True,
+    rule=GROUP_MESSAGE,
+)
 
 # 猜歌玩法不参与高峰期「额外 1 BREAK」附加费（含局内答题 on_message）。
 for _guess_matcher in (
@@ -345,6 +356,7 @@ for _guess_matcher in (
     guess_20q_start,
     guess_20q_solve,
     guess_20q_reset,
+    guess_20q_list,
 ):
     setattr(_guess_matcher, '_maimaidx_busy_surcharge_exempt', True)
 
@@ -1650,6 +1662,8 @@ async def _(event: MessageEvent):
     first_guess = data.user_attempts[uid_key] == 1
     pic_difficulty = data.difficulty if isinstance(data, GuessPicData) else None
     if match_guess_answer(ans, data.answer, pic_difficulty=pic_difficulty):
+        if data.end:
+            await guess_music_solve.finish()
         data.end = True
         settlement = await _award_guess_points(
             event,
@@ -1956,7 +1970,7 @@ def _parse_rating_match(matched) -> tuple[int, int]:
     duration_raw = matched.group(3)
     difficulty = int(attached or spaced) if (attached or spaced) else random.randint(1, 4)
     duration = int(duration_raw) if duration_raw else DEFAULT_DURATION
-    return difficulty, max(10, min(300, duration))
+    return difficulty, max(MIN_DURATION, min(300, duration))
 
 
 async def _prerender_reveal_segment(sd_best, dx_best, target_name, target_rating):
@@ -2049,7 +2063,7 @@ async def _(event: MessageEvent, matched=RegexMatched()):
         难度 {difficulty} · 展示 {len(selected)} 首 / 共 {data.total_chart_count} 首
         ⏱ {duration}秒作答时间，发送数字猜Rating（可修改）
         最接近者获胜 🏆
-        题主不能作答或参与奖励；难度越高积分与BREAK越高。
+        题主不能作答或参与奖励；满3人开局才发BREAK，前二名分别+2/+1，第一名差>200本局无BREAK。
     ''')
 
     compact = bool(getattr(maiconfig, 'maimaidx_compact_messages', True))
@@ -2802,9 +2816,10 @@ from ..libraries import maimaidx_guess_scheduler  # noqa: F401
 def _twentyq_intro() -> str:
     return dedent(f'''\
         🐱 你想我猜开始！Milk 心里想了一首舞萌曲目～
-        提问用「我问」前缀，猜曲名用「我猜」前缀，共 {TWENTYQ_MAX_QUESTIONS} 次提问，限时 {TWENTYQ_DURATION} 秒。
+        提问用「我问」前缀，猜曲名用「我猜」前缀，共 {TWENTYQ_MAX_QUESTIONS} 次提问。
+        问问题阶段不限时；问完后进入猜曲阶段，限时 {TWENTYQ_GUESS_WINDOW} 秒。
         可问：分类 / BPM / 定数 / 版本 / 是否 DX 谱面 / 谱师 / 艺术家 / 标题特征。
-        猜错不结束，超时公布答案。输入「重置你想我猜」可结束本局。
+        猜错不结束，超时公布答案。输入「查看已有信息」可看本局问答记录，输入「重置你想我猜」可结束本局。
     ''')
 
 
@@ -2831,80 +2846,139 @@ async def _(event: MessageEvent):
         twentyq_guess.unlock(gid)
         raise
 
-    await _guess_notify(guess_20q_start, event, _twentyq_intro(), reply=True)
+    try:
+        await _guess_notify(guess_20q_start, event, _twentyq_intro(), reply=True)
 
-    remaining = data.duration
-    while remaining > 0:
-        await asyncio.sleep(1)
+        # ── 阶段1：问问题阶段，不限总时长；空闲超过 TWENTYQ_IDLE_TIMEOUT 才兜底结束 ──
+        idle_timeout_hit = False
+        while data.question_count < data.max_questions:
+            await asyncio.sleep(1)
+            current = twentyq_guess.get(gid)
+            # 游戏被重置/替换：无状态可结算，直接退出。
+            if current is not data:
+                return
+            # 有人猜对（data.end=True）：跳出循环走后续结算，不能 return。
+            if current.end:
+                break
+            if data.idle_seconds() >= TWENTYQ_IDLE_TIMEOUT:
+                idle_timeout_hit = True
+                break
+
         current = twentyq_guess.get(gid)
-        if current is not data or current.end:
-            break
-        remaining -= 1
-        if remaining in TWENTYQ_COUNTDOWN:
+        # 仅当游戏被重置/替换时才退出；猜对导致的 end 要继续走结算。
+        if current is not data:
+            return
+
+        # ── 阶段2：猜测阶段（正常问完进入；空闲超时/猜对跳过直接收尾）──
+        if not idle_timeout_hit and not data.end and data.question_count >= data.max_questions:
             await _guess_notify(
                 guess_20q_start, event,
-                f'⏳ 你想我猜还剩 {remaining} 秒！已提问 {data.question_count} 次。',
+                f'📝 提问次数用完啦！进入猜曲阶段，限时 {TWENTYQ_GUESS_WINDOW} 秒，'
+                f'用「我猜 曲名」抢猜～',
             )
+            remaining = TWENTYQ_GUESS_WINDOW
+            while remaining > 0:
+                await asyncio.sleep(1)
+                current = twentyq_guess.get(gid)
+                # 游戏被重置/替换：无状态可结算，直接退出。
+                if current is not data:
+                    return
+                # 有人猜对：跳出循环走后续结算，不能 return。
+                if current.end:
+                    break
+                remaining -= 1
+                if remaining in TWENTYQ_COUNTDOWN:
+                    await _guess_notify(
+                        guess_20q_start, event,
+                        f'⏳ 猜曲阶段还剩 {remaining} 秒！',
+                    )
 
-    current = twentyq_guess.get(gid)
-    if current is not data:
-        return
+        current = twentyq_guess.get(gid)
+        if current is not data:
+            return
 
-    if data.winner_uid:
-        uid = data.winner_uid
-        name = data.winner_name or '群友'
-        raw_base = twentyq_base_points(data.question_count)
-        multiplier = 1
-        multiplier_tags: List[str] = []
-        if await guess_boost_card.consume_one(gid, uid):
-            multiplier *= 2
-            multiplier_tags.append('限时加倍卡×2')
-        (
-            added, _raw, combo, _streak, total, rank, period_snapshot,
-        ) = await guess_score.award_correct_guess(
-            gid, uid, name, raw_base, multiplier,
-            mode=guess_score.MODE_20Q,
-        )
-        settlement = guess_score.format_settlement_lines(
-            added, raw_base, combo, multiplier, _streak, total, rank,
-            period_snapshot, multiplier_tags,
-        )
-        from ..libraries.maimaidx_break import break_db
+        if data.winner_uid:
+            uid = data.winner_uid
+            name = data.winner_name or '群友'
+            # 先提示「正在结算」再做积分计算，确保该提示在结算结果消息之前发出。
+            await _guess_notify(
+                guess_20q_start, event,
+                f'⏳ 正在结算 {name} 的本局贡献…',
+            )
+            raw_base = twentyq_base_points(data.question_count)
+            multiplier = 1
+            multiplier_tags: List[str] = []
+            if await guess_boost_card.consume_one(gid, uid):
+                multiplier *= 2
+                multiplier_tags.append('限时加倍卡×2')
+            (
+                added, _raw, combo, _streak, total, rank, period_snapshot,
+            ) = await guess_score.award_correct_guess(
+                gid, uid, name, raw_base, multiplier,
+                mode=guess_score.MODE_20Q,
+            )
+            settlement = guess_score.format_settlement_lines(
+                added, raw_base, combo, multiplier, _streak, total, rank,
+                period_snapshot, multiplier_tags,
+            )
+            from ..libraries.maimaidx_break import break_db
 
-        reward = break_db.award_guess_points(
-            data.winner_billing, added, group_id=str(gid),
-        )
-        break_part = ''
-        if reward.break_added > 0:
-            double_tag = ''
-            if reward.doubled:
-                from ..libraries.maimaidx_card import format_duration
-                double_tag = (
-                    f'（双倍BREAK卡生效中，剩余 {format_duration(reward.double_remaining)}）'
+            reward = break_db.award_guess_points(
+                data.winner_billing, added, group_id=str(gid),
+            )
+            break_part = ''
+            if reward.break_added > 0:
+                double_tag = ''
+                if reward.doubled:
+                    from ..libraries.maimaidx_card import format_duration
+                    double_tag = (
+                        f'（双倍BREAK卡生效中，剩余 {format_duration(reward.double_remaining)}）'
+                    )
+                break_part = (
+                    f'\n💳 猜对奖励 +{reward.break_added} BREAK'
+                    f'（余额 {reward.balance}）{double_tag}'
                 )
-            break_part = (
-                f'\n💳 猜对奖励 +{reward.break_added} BREAK'
-                f'（余额 {reward.balance}）{double_tag}'
+            log.info(
+                f'[Guess20Q] 猜对结束 gid={gid} answer={data.music.title} '
+                f'id={data.music.id} winner={name}({uid}) '
+                f'questions={data.question_count}/{data.max_questions}'
             )
-        result = (
-            f'🎉 恭喜 {name} 猜对啦！用了 {data.question_count} 次提问。\n'
-            f'{twentyq_guess.reveal_text(data)}\n\n{settlement}{break_part}'
-        )
-        await _safe_matcher_send(
-            guess_20q_start, event, result, gid, fatal=False,
-        )
-    else:
-        await guess_score.reset_all_streaks(gid)
-        result = (
-            '⏰ 时间到（或提问机会已用完），没有人猜出来喵～\n'
-            f'{twentyq_guess.reveal_text(data)}'
-        )
-        await _safe_matcher_send(
-            guess_20q_start, event, result, gid, fatal=False,
-        )
-
-    twentyq_guess.end(gid, expected=data)
+            result = (
+                f'🎉 恭喜 {name} 猜对啦！全场共提问 {data.question_count} 次。\n'
+                f'{twentyq_guess.reveal_text(data)}\n\n{settlement}{break_part}'
+            )
+            await _safe_matcher_send(
+                guess_20q_start, event, result, gid, fatal=False,
+            )
+        else:
+            await guess_score.reset_all_streaks(gid)
+            log.info(
+                f'[Guess20Q] 超时结束 gid={gid} answer={data.music.title} '
+                f'id={data.music.id} questions={data.question_count}/{data.max_questions} '
+                f'无人猜对'
+            )
+            result = (
+                '⏰ 时间到（或提问机会已用完），没有人猜出来喵～\n'
+                f'{twentyq_guess.reveal_text(data)}'
+            )
+            await _safe_matcher_send(
+                guess_20q_start, event, result, gid, fatal=False,
+            )
+    finally:
+        # 确保结算阶段异常时释放群状态；end 内部有 expected 身份校验，重复调用安全。
+        twentyq_guess.end(gid, expected=data)
     await guess_20q_start.finish()
+
+
+# 你想我猜（20 问）测试期提示：每隔几次提问追加一次，结算/猜对/失败等关键节点始终追加。
+# 避免每条回复都带提示造成刷屏，同时保证玩家有反馈通道。
+_TWENTYQ_TEST_NOTICE = '\n\n— 测试版本，如遇数据/语义错误请联系管理员反馈。'
+_TWENTYQ_NOTICE_EVERY_N = 5  # 提问回复每 N 条带一次提示
+
+
+def _twentyq_notice_for_question(used: int) -> str:
+    """提问回复的提示：每 N 次提问带一次。used 为已用提问次数（从 1 起）。"""
+    return _TWENTYQ_TEST_NOTICE if used % _TWENTYQ_NOTICE_EVERY_N == 0 else ''
 
 
 @guess_20q_solve.handle()
@@ -2921,37 +2995,52 @@ async def _(event: MessageEvent):
         return
 
     uid_key = platform_user_id(event)
-    rate_limit_msg = consume_guess_answer_slot(uid_key)
-    if rate_limit_msg:
-        await guess_20q_solve.finish(
-            adapt_guess_outbound(rate_limit_msg, event=event),
-            reply_message=resolve_reply_message(event, reply_message=True),
-        )
 
-    result = twentyq_guess.process_message(
+    result = await twentyq_guess.process_message(
         gid, uid_key, get_sender_display_name(event), text,
         billing_id=billing_user_id(event),
     )
     kind = result.get('kind')
 
     if kind == 'win':
+        # 即时反馈：给原消息加 ✅；react 不可用时回退到简短文本。
+        # 「正在结算…」提示统一改由 guess_20q_start 结算流程开头发出，
+        # 确保它在结算结果之前——此前由这里发送，但与结算循环并发，
+        # react_processing 耗时会让「正在结算」反而排在结算结果之后。
         bot = resolve_event_bot(event)
         reacted = await react_processing(bot, event, emoji_id=REACT_EMOJI_CHECK)
         if not reacted:
             await _guess_notify(
                 guess_20q_solve, event,
-                f'✅ {get_sender_display_name(event)} 猜对了！正在结算…',
+                f'✅ {get_sender_display_name(event)} 猜对了！{_TWENTYQ_TEST_NOTICE}',
                 mention_sender=True,
             )
         return
 
     if kind == 'wrong_guess':
+        # 限流只作用于真正的猜答案尝试（猜错）。
+        # 「我问 是非题」和普通聊天完全不限流；
+        # 自然聊天里「我猜今天会下雨」也会走到这里，但只占一次名额，可接受。
+        rate_limit_msg = consume_guess_answer_slot(uid_key)
+        if rate_limit_msg:
+            await guess_20q_solve.finish(
+                adapt_guess_outbound(rate_limit_msg, event=event),
+                reply_message=resolve_reply_message(event, reply_message=True),
+            )
         # 猜错不结束游戏，让其他人继续猜，直到超时公布答案。
         guess_text = result.get('guess', '')
         hint = f'「{guess_text}」' if guess_text else ''
         await _guess_notify(
             guess_20q_solve, event,
-            f'❌ {hint}不对哦，继续猜～',
+            f'❌ {hint}不对哦，继续猜～{_TWENTYQ_TEST_NOTICE}',
+            mention_sender=True,
+        )
+        return
+
+    if kind == 'busy':
+        await _guess_notify(
+            guess_20q_solve, event,
+            f'喵～上一个问题还在确认中（可能正在问 AI），请稍等一下再提问哦～{_TWENTYQ_TEST_NOTICE}',
             mention_sender=True,
         )
         return
@@ -2960,9 +3049,11 @@ async def _(event: MessageEvent):
         suffix = f'\n（还可提问 {result["remaining"]} 次）'
         if result.get('last'):
             suffix = '\n⚠️ 提问次数用完啦！接下来只能用「我猜 曲名」抢猜。'
+        # 提问回复：每 N 次带一次测试提示，避免刷屏
+        notice = _twentyq_notice_for_question(result.get('used', 0))
         await _guess_notify(
             guess_20q_solve, event,
-            f'{result["answer"]}{suffix}',
+            f'{result["answer"]}{suffix}{notice}',
             mention_sender=True,
         )
         return
@@ -2970,7 +3061,7 @@ async def _(event: MessageEvent):
     if kind == 'no_questions':
         await _guess_notify(
             guess_20q_solve, event,
-            '提问次数用完啦，用「我猜 曲名」抢猜吧～',
+            f'提问次数用完啦，用「我猜 曲名」抢猜吧～{_TWENTYQ_TEST_NOTICE}',
             mention_sender=True,
         )
         return
@@ -2978,14 +3069,15 @@ async def _(event: MessageEvent):
     if kind == 'failed':
         await _guess_notify(
             guess_20q_solve, event,
-            '唔…这不是 Milk 心里想的那首喵，很遗憾本局结束。',
+            f'唔…这不是 Milk 心里想的那首喵，很遗憾本局结束。{_TWENTYQ_TEST_NOTICE}',
             mention_sender=True,
         )
         return
 
     if kind == 'unknown':
         await _guess_notify(
-            guess_20q_solve, event, result['answer'],
+            guess_20q_solve, event,
+            f'{result["answer"]}{_TWENTYQ_TEST_NOTICE}',
             mention_sender=True,
         )
 
@@ -3001,8 +3093,39 @@ async def _(event: MessageEvent):
         )
     data = twentyq_guess.get(gid)
     answer = twentyq_guess.reveal_text(data) if data else ''
+    if data:
+        log.info(
+            f'[Guess20Q] 管理员重置 gid={gid} answer={data.music.title} '
+            f'id={data.music.id} questions={data.question_count}/{data.max_questions}'
+        )
     twentyq_guess.end(gid)
     msg = '你想我猜已重置。'
     if answer:
         msg += f'\n{answer}'
     await guess_20q_reset.finish(msg, reply_message=True)
+
+
+@guess_20q_list.handle()
+async def _(event: MessageEvent):
+    gid = get_event_group_id(event)
+    if gid is None:
+        return
+    data = twentyq_guess.get(gid)
+    if data is None or data.end:
+        await guess_20q_list.finish(
+            '当前没有进行中的你想我猜。', reply_message=True,
+        )
+    lines = [f'📋 本局已确认信息（{data.question_count}/{data.max_questions} 次提问）：']
+    if not data.qa:
+        lines.append('（还没有提问记录，用「我问 是非题」开始提问吧～）')
+    else:
+        for i, qa in enumerate(data.qa, 1):
+            name = qa.name or '群友'
+            info = _qa_display_info(qa)
+            lines.append(f'{i}. [{name}] {info}\n   → {qa.answer}')
+    remaining_q = data.remaining()
+    if remaining_q > 0:
+        lines.append(f'\n还剩 {remaining_q} 次提问机会，猜曲名用「我猜 曲名」。')
+    else:
+        lines.append('\n提问次数已用完，只能用「我猜 曲名」抢猜。')
+    await guess_20q_list.finish('\n'.join(lines), reply_message=True)

@@ -124,7 +124,7 @@ class Config(BaseModel):
     maimaidx_busy_free_requests: int = 30
     maimaidx_busy_surcharge_break: int = 1
     # 卡密商店链接：BREAK 不足或卡密不存在时引导主人前往购买。
-    maimaidx_store_url: str = 'https://store.awmc.team'
+    maimaidx_store_url: str = 'https://store.awmc.team/item?id=91'
     # 合并连续提示并省略非必要的“处理中”消息，降低平台发信频率。
     maimaidx_compact_messages: bool = True
     # 开始处理时对触发消息贴的 QQ 表情 ID（NapCat set_msg_emoji_like）；空=关闭。
@@ -202,6 +202,12 @@ class Config(BaseModel):
     b50_llm_key: str = ''
     b50_llm_model: str = 'gemini-3-flash-preview'
     b50_assets_path: str = ''
+
+    # ---------- 你想我猜（20 问）LLM 兜底 ----------
+    # 规则未命中（unknown）时调用 LLM 判断是非题，复用 b50_llm_* 配置。
+    # 默认开启；未配 b50_llm_key 时自动跳过（走原 unknown 提示，不消耗次数）。
+    # 设为 false 可强制关闭。GUESS_20Q_LLM_ENABLE
+    guess_20q_llm_enable: bool = True
 
     # ---------- 平台适配（OneBot / 官方 QQ） ----------
     # onebot | qq_official —— MAIMAIDX_PLATFORM

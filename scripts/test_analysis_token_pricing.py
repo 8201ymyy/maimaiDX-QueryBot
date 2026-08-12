@@ -117,6 +117,9 @@ class FakeBreakDb:
         self.adjustment = None
         self.usage = None
 
+    def billing_enabled(self):
+        return True
+
     def add_balance(self, qqid, delta, reason, *, meta=None):
         self.adjustment = (qqid, delta, reason, meta)
         self.balance += delta
@@ -136,6 +139,7 @@ settlement = load_functions(
     ROOT / "libraries" / "maimaidx_break.py",
     {"settle_analysis_charge"},
     {
+        "Any": Any,
         "Optional": Optional,
         "break_db": fake_db,
         "is_superuser_exempt": lambda _qqid: False,

@@ -14,7 +14,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -24,8 +24,92 @@ from uuid import uuid4
 LOG = logging.getLogger("maimaidx.feishu_ops")
 SERVICE_NAME = "maimaidx-bot.service"
 STATUS_SCRIPT = "/usr/local/bin/maimaidx-report-status"
-MAX_LOG_LINES = 100
+MAX_LOG_LINES = 50
+# 刷新时一次性拉取的原始行数上限（防 journalctl 超时）。
+# 5000 行 / 50 每页 = 100 页，翻页足够。
+LOG_FETCH_LINES_ALL = 5000
+LOG_FETCH_TIMEOUT_SECONDS = 30
+# 默认日志窗口：当前往前 5 分钟。窗口小 + -n 上限，journalctl 同步秒级返回。
+LOG_WINDOW_DEFAULT_SECS = 300
+# 快照过期阈值：超过此时间未刷新则下次走全量，避免漏数据。
+LOG_SNAPSHOT_STALE_SECS = 600
 MAX_BREAK_GRANT = 100_000
+
+
+_WINDOW_RE = re.compile(r"^\s*(\d+)\s*(m|h)\s*$", re.IGNORECASE)
+
+
+def parse_window_secs(text: str) -> Optional[int]:
+    """解析日志窗口参数：支持「2h」「1h」「10m」「30m」，返回秒数。
+
+    仅允许 m（分钟）和 h（小时）。非法返回 None。
+    """
+    if not text:
+        return None
+    m = _WINDOW_RE.match(text)
+    if not m:
+        return None
+    n = int(m.group(1))
+    if n <= 0:
+        return None
+    return n * 60 if m.group(2).lower() == "m" else n * 3600
+
+
+@dataclass
+class LogSnapshot:
+    """日志翻页快照。翻页只移动 cursor，不重新调 journalctl；刷新走「去头填尾」增量。
+
+    lines 按时间正序（旧→新）存储，lines[-page_size:] 即最新一页。
+    current_page=0 表示最新一页，正向递增表示更早的页。
+    last_ts 为 lines 最后一行的 short-iso 时间戳，用于增量去重；
+    无行时为空串，下次刷新走全量。
+    window_secs 为本快照对应的日志窗口秒数（用于刷新时复用窗口）。
+    """
+
+    lines: list[str]
+    errors_only: bool
+    fetched_at: float
+    window_secs: int = LOG_WINDOW_DEFAULT_SECS
+    page_size: int = MAX_LOG_LINES
+    current_page: int = 0
+    last_ts: str = ""
+
+    def total_pages(self) -> int:
+        if not self.lines:
+            return 1
+        return max(1, (len(self.lines) + self.page_size - 1) // self.page_size)
+
+    def current_lines(self) -> list[str]:
+        if not self.lines:
+            return []
+        total = len(self.lines)
+        end = total - self.current_page * self.page_size
+        start = max(0, end - self.page_size)
+        return self.lines[start:end]
+
+    def go_prev(self) -> bool:
+        """向更早翻一页。已到最早一页返回 False。"""
+        if self.current_page + 1 >= self.total_pages():
+            return False
+        self.current_page += 1
+        return True
+
+    def go_next(self) -> bool:
+        """向更新翻一页。已在最新一页返回 False。"""
+        if self.current_page <= 0:
+            return False
+        self.current_page -= 1
+        return True
+
+
+# short-iso 每行以「YYYY-MM-DD HH:MM:SS」开头
+_LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+
+
+def _line_ts(line: str) -> str:
+    """提取日志行的 short-iso 时间戳，无匹配返回空串。"""
+    m = _LOG_TS_RE.match(line)
+    return m.group(1) if m else ""
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 MENTION_RE = re.compile(r"@_user_\d+\s*")
@@ -588,20 +672,63 @@ def message_stats_card(rows: list[dict[str, Any]], *, days: int = 1) -> dict:
     return _card("消息量统计", "\n".join(lines), template="green", actions=actions)
 
 
-def logs_card(lines: list[str], *, errors_only: bool, is_admin: bool) -> dict:
-    label = "错误日志" if errors_only else "运行日志"
-    body = "\n".join(lines[-MAX_LOG_LINES:]) or "没有匹配的日志。"
+def logs_card(snapshot: LogSnapshot, *, is_admin: bool) -> dict:
+    label = "错误日志" if snapshot.errors_only else "运行日志"
+    page_lines = snapshot.current_lines()
+    body = "\n".join(page_lines) or "没有匹配的日志。"
     body = body[-7000:]
+    total = len(snapshot.lines)
+    total_pages = snapshot.total_pages()
+    # 显示页码：最新一页 = 最后一页，越早页码越小
+    page_num = total_pages - snapshot.current_page
+    # 窗口标签：「近 2h」「近 10m」等
+    ws = snapshot.window_secs
+    if ws >= 3600 and ws % 3600 == 0:
+        mode_label = f"近 {ws // 3600}h"
+    elif ws >= 60 and ws % 60 == 0:
+        mode_label = f"近 {ws // 60}m"
+    else:
+        mode_label = f"近 {ws}s"
+    header_line = (
+        f"已脱敏 · {mode_label} · 共 {total} 行 · 第 {page_num}/{total_pages} 页"
+    )
     actions = [
-        _button("刷新", "errors" if errors_only else "logs", primary=True, limit=30),
-        _button("运行状态", "status"),
+        _button(
+            "刷新",
+            "logs_refresh",
+            primary=True,
+            errors_only=snapshot.errors_only,
+            window_secs=snapshot.window_secs,
+        ),
+        _button(
+            "上一页(更早)",
+            "logs_prev",
+            errors_only=snapshot.errors_only,
+        ),
+        _button(
+            "下一页(更新)",
+            "logs_next",
+            errors_only=snapshot.errors_only,
+        ),
     ]
+    # 快捷窗口切换按钮（保留原窗口参数并切换）
+    for ws_btn, ws_label in ((3600, "近1h"), (600, "近10m"), (7200, "近2h")):
+        if ws_btn != snapshot.window_secs:
+            actions.append(
+                _button(
+                    ws_label,
+                    "logs_refresh",
+                    errors_only=snapshot.errors_only,
+                    window_secs=ws_btn,
+                )
+            )
+    actions.append(_button("运行状态", "status"))
     if is_admin:
         actions.append(_button("管理", "admin_menu"))
     return _card(
         f"AWMC Bot {label}",
-        f"已脱敏，最多显示 {MAX_LOG_LINES} 行。\n{body}",
-        template="red" if errors_only and lines else "blue",
+        f"{header_line}\n{body}",
+        template="red" if snapshot.errors_only and page_lines else "blue",
         actions=actions,
         plain_text=True,
     )
@@ -798,22 +925,59 @@ class SystemController:
         report["disk_percent"] = usage.used / usage.total * 100
         return report
 
-    def logs(self, limit: int, *, errors_only: bool) -> list[str]:
-        limit = min(MAX_LOG_LINES, max(1, int(limit)))
-        raw = self._run(
-            [
-                "journalctl",
-                "-u",
-                SERVICE_NAME,
-                "-n",
-                str(max(limit * 5, 100)),
-                "--no-pager",
-                "-o",
-                "short-iso",
-            ],
-            timeout=10,
-        )
-        return sanitize_logs(raw.splitlines(), errors_only=errors_only)[-limit:]
+    def logs(
+        self,
+        *,
+        errors_only: bool = False,
+        window_secs: int = LOG_WINDOW_DEFAULT_SECS,
+    ) -> list[str]:
+        """拉取近 window_secs 秒的日志，带行数上限和脱敏。
+
+        - --since 限定窗口起点，-n 上限兜底防 journalctl 超时。
+        """
+        since_ts = time.time() - window_secs
+        since_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since_ts))
+        args = [
+            "journalctl",
+            "-u",
+            SERVICE_NAME,
+            "-n",
+            str(LOG_FETCH_LINES_ALL),
+            "--no-pager",
+            "-o",
+            "short-iso",
+            "--since",
+            since_str,
+        ]
+        raw = self._run(args, timeout=LOG_FETCH_TIMEOUT_SECONDS)
+        return sanitize_logs(raw.splitlines(), errors_only=errors_only)
+
+    def logs_incremental(
+        self,
+        *,
+        errors_only: bool = False,
+        since_ts: str,
+    ) -> list[str]:
+        """增量拉取：只拉 since_ts 时间点之后的新日志行。
+
+        --since 是闭区间，会重复包含 since_ts 那秒的行，调用方需用
+        _line_ts > since_ts 去重。
+        """
+        args = [
+            "journalctl",
+            "-u",
+            SERVICE_NAME,
+            "-n",
+            str(LOG_FETCH_LINES_ALL),
+            "--no-pager",
+            "-o",
+            "short-iso",
+            "--since",
+            since_ts,
+        ]
+        raw = self._run(args, timeout=LOG_FETCH_TIMEOUT_SECONDS)
+        lines = sanitize_logs(raw.splitlines(), errors_only=errors_only)
+        return [line for line in lines if _line_ts(line) > since_ts]
 
     def control(self, operation: str) -> None:
         if operation not in {"start", "stop", "restart"}:
@@ -949,6 +1113,10 @@ class FeishuOpsBot:
         self.system = SystemController()
         self.admin = AdminClient(config.admin_api_url, config.admin_api_token)
         self.actions = ActionStore(config.state_db)
+        # 日志翻页快照：按 (chat_id, errors_only) 隔离。翻页不重新拉 journalctl。
+        self._log_snapshots: dict[tuple[str, bool], LogSnapshot] = {}
+        self._log_refreshing: set[tuple[str, bool]] = set()
+        self._log_lock = threading.Lock()
         self.client = (
             lark_module.Client.builder()
             .app_id(config.app_id)
@@ -987,7 +1155,7 @@ class FeishuOpsBot:
         if not response.success():
             raise RuntimeError(f"Feishu reply failed: {response.code} {response.msg}")
 
-    def _send_card(self, receive_id_type: str, receive_id: str, card: dict) -> None:
+    def _send_card(self, receive_id_type: str, receive_id: str, card: dict) -> str:
         im = self.lark.im.v1
         request = (
             im.CreateMessageRequest.builder()
@@ -1005,6 +1173,19 @@ class FeishuOpsBot:
         response = self.client.im.v1.message.create(request)
         if not response.success():
             raise RuntimeError(f"Feishu send failed: {response.code} {response.msg}")
+        return str(response.data.message_id or "")
+
+    def _delete_card(self, message_id: str) -> None:
+        """撤回机器人自己发送的消息（24h 内有效，超时静默失败）。"""
+        if not message_id:
+            return
+        im = self.lark.im.v1
+        request = im.DeleteMessageRequest.builder().message_id(message_id).build()
+        response = self.client.im.v1.message.delete(request)
+        if not response.success():
+            LOG.warning(
+                "failed to recall card %s: %s %s", message_id, response.code, response.msg
+            )
 
     @staticmethod
     def _response(card: dict | None = None, toast: str = "") -> dict:
@@ -1032,17 +1213,209 @@ class FeishuOpsBot:
                 template="red",
             )
 
-    def _safe_logs_card(self, limit: int, errors_only: bool, is_admin: bool) -> dict:
+    def _log_key(self, chat_id: str, errors_only: bool) -> tuple[str, bool]:
+        # 群聊按群隔离；私聊（菜单事件）chat_id 为空，按 open_id 维度由调用方传入
+        return (chat_id or "_private", errors_only)
+
+    def _can_incremental(self, snapshot: Optional[LogSnapshot], window_secs: int) -> bool:
+        """判断是否可走增量拉取。条件：有快照、同窗口、未过期、有 last_ts。"""
+        if snapshot is None or not snapshot.last_ts:
+            return False
+        if snapshot.window_secs != window_secs:
+            return False
+        if time.time() - snapshot.fetched_at > LOG_SNAPSHOT_STALE_SECS:
+            return False
+        return True
+
+    def _refresh_logs(
+        self,
+        chat_id: str,
+        errors_only: bool,
+        window_secs: int,
+        is_admin: bool,
+    ) -> dict:
+        """拉取日志并更新快照。
+
+        优先走「去头填尾」增量：基于上次快照 last_ts 只拉新行，追加到尾部，
+        超过 LOG_FETCH_LINES_ALL 时丢弃头部等量旧行，current_page 回到最新页。
+        无快照/快照过期/窗口变更/增量失败时走全量 fallback。
+        """
+        key = self._log_key(chat_id, errors_only)
+        with self._log_lock:
+            snapshot = self._log_snapshots.get(key)
+
+        # 尝试增量
+        if self._can_incremental(snapshot, window_secs):
+            try:
+                new_lines = self.system.logs_incremental(
+                    errors_only=errors_only, since_ts=snapshot.last_ts
+                )
+            except Exception:
+                LOG.exception("incremental log fetch failed, fallback to full")
+                new_lines = None
+            if new_lines is not None:
+                with self._log_lock:
+                    snapshot.lines.extend(new_lines)
+                    # 超限：丢头部等量旧行（去头填尾）
+                    if len(snapshot.lines) > LOG_FETCH_LINES_ALL:
+                        snapshot.lines = snapshot.lines[-LOG_FETCH_LINES_ALL:]
+                    snapshot.fetched_at = time.time()
+                    snapshot.last_ts = (
+                        _line_ts(snapshot.lines[-1]) if snapshot.lines else ""
+                    )
+                    snapshot.current_page = 0
+                    current = snapshot
+                return logs_card(current, is_admin=is_admin)
+
+        # 全量 fallback
         try:
-            lines = self.system.logs(limit, errors_only=errors_only)
-            return logs_card(lines, errors_only=errors_only, is_admin=is_admin)
+            lines = self.system.logs(
+                errors_only=errors_only, window_secs=window_secs
+            )
         except Exception as exc:
             LOG.exception("log query failed")
+            # 全量失败保留旧快照（管理员可继续翻页看旧数据）
+            if snapshot is not None:
+                return logs_card(snapshot, is_admin=is_admin)
             return _card(
                 "日志查询失败",
                 f"{type(exc).__name__}：{str(exc)[:300]}",
                 template="red",
             )
+        new_snapshot = LogSnapshot(
+            lines=lines,
+            errors_only=errors_only,
+            fetched_at=time.time(),
+            window_secs=window_secs,
+            last_ts=_line_ts(lines[-1]) if lines else "",
+        )
+        with self._log_lock:
+            self._log_snapshots[key] = new_snapshot
+        return logs_card(new_snapshot, is_admin=is_admin)
+
+    def _safe_logs_card(
+        self,
+        errors_only: bool,
+        is_admin: bool,
+        *,
+        chat_id: str = "",
+        window_secs: int = LOG_WINDOW_DEFAULT_SECS,
+        receive_id_type: str = "chat_id",
+    ) -> dict | None:
+        """提交后台日志拉取，worker 完成后投递日志卡片并撤回占位卡。"""
+        return self._queue_log_refresh(
+            receive_id_type,
+            chat_id,
+            errors_only,
+            window_secs,
+            is_admin,
+        )
+
+    def _queue_log_refresh(
+        self,
+        receive_id_type: str,
+        receive_id: str,
+        errors_only: bool,
+        window_secs: int,
+        is_admin: bool,
+    ) -> dict | None:
+        """后台拉取 journalctl，完成后另发新卡片并撤回占位卡。
+
+        飞书卡片回调和长连接心跳共用事件线程。journalctl 曾在生产环境连续
+        跑满 20 秒，既让卡片报“目标服务调用超时”，也会拖断 WebSocket。
+        这里只在事件线程登记任务；慢 I/O 全部在线程中完成。
+
+        正常提交返回 None：先发占位卡拿 message_id，worker 完成后发新卡片
+        再撤回占位卡，避免占位卡刷屏。重复提交返回「刷新中」占位卡。
+        """
+        if not receive_id:
+            # 测试或缺少投递目标时保留可诊断的同步回退。
+            return self._refresh_logs(
+                receive_id, errors_only, window_secs, is_admin
+            )
+        key = self._log_key(receive_id, errors_only)
+        with self._log_lock:
+            if key in self._log_refreshing:
+                return _card(
+                    "日志刷新中",
+                    "已有同类日志刷新任务正在执行，请稍候。",
+                    template="orange",
+                )
+            self._log_refreshing.add(key)
+
+        if window_secs >= 3600 and window_secs % 3600 == 0:
+            scope = f"近 {window_secs // 3600}h"
+        elif window_secs >= 60 and window_secs % 60 == 0:
+            scope = f"近 {window_secs // 60}m"
+        else:
+            scope = f"近 {window_secs}s"
+        placeholder = _card(
+            "日志刷新中",
+            f"正在后台读取{scope}日志，完成后会发送新卡片。",
+            template="orange",
+        )
+        try:
+            placeholder_id = self._send_card(receive_id_type, receive_id, placeholder)
+        except Exception:
+            LOG.warning(
+                "placeholder card send failed; worker will deliver result directly"
+            )
+            placeholder_id = ""
+
+        def worker() -> None:
+            try:
+                card = self._refresh_logs(
+                    receive_id, errors_only, window_secs, is_admin
+                )
+                self._send_card(receive_id_type, receive_id, card)
+                if placeholder_id:
+                    self._delete_card(placeholder_id)
+            except Exception:
+                LOG.exception("failed to deliver refreshed logs")
+            finally:
+                with self._log_lock:
+                    self._log_refreshing.discard(key)
+
+        threading.Thread(
+            target=worker,
+            name=f"logs-refresh-{'errors' if errors_only else 'all'}",
+            daemon=True,
+        ).start()
+        return None
+
+    def _paginate_logs(
+        self,
+        chat_id: str,
+        errors_only: bool,
+        direction: str,
+        is_admin: bool,
+    ) -> tuple[dict, bool]:
+        """翻页：只移动 cursor，不重新拉 journalctl。无快照时自动刷新一次。
+
+        返回 (卡片, 是否移动成功)；移动失败表示已到边界。
+        """
+        with self._log_lock:
+            snapshot = self._log_snapshots.get(
+                self._log_key(chat_id, errors_only)
+            )
+            if snapshot is not None:
+                if direction == "prev":
+                    moved = snapshot.go_prev()
+                else:
+                    moved = snapshot.go_next()
+                current = snapshot
+        if snapshot is None:
+            return (
+                self._queue_log_refresh(
+                    "chat_id",
+                    chat_id,
+                    errors_only,
+                    LOG_WINDOW_DEFAULT_SECS,
+                    is_admin,
+                ),
+                True,
+            )
+        return logs_card(current, is_admin=is_admin), moved
 
     def _safe_business_card(self, kind: str, *, days: int = 1) -> dict:
         try:
@@ -1111,7 +1484,7 @@ class FeishuOpsBot:
         command, args = parse_command(extract_text(message.content))
         is_admin = self.is_admin(open_id)
         try:
-            card = self._dispatch_command(command, args, open_id, is_admin)
+            card = self._dispatch_command(command, args, open_id, is_admin, chat_id)
         except Exception as exc:
             if isinstance(exc, ValueError):
                 LOG.info("command usage rejected: %s", command)
@@ -1121,10 +1494,16 @@ class FeishuOpsBot:
                 card = _card(
                     "操作失败", f"{type(exc).__name__}：{str(exc)[:300]}", template="red"
                 )
-        self._reply_card(message.message_id, card)
+        if card is not None:
+            self._reply_card(message.message_id, card)
 
     def _dispatch_command(
-        self, command: str, args: list[str], open_id: str, is_admin: bool
+        self,
+        command: str,
+        args: list[str],
+        open_id: str,
+        is_admin: bool,
+        chat_id: str = "",
     ) -> dict:
         if command == "menu":
             return menu_card(
@@ -1135,8 +1514,18 @@ class FeishuOpsBot:
         if command == "status":
             return self._safe_status_card(is_admin)
         if command in {"logs", "errors"}:
-            limit = min(MAX_LOG_LINES, max(1, int(args[0]) if args else 30))
-            return self._safe_logs_card(limit, command == "errors", is_admin)
+            # 解析时间窗口参数：「日志 2h」「错误 10m」「日志 1h」等
+            # 无参数则默认 LOG_WINDOW_DEFAULT_SECS（近 5 分钟）
+            window_secs = LOG_WINDOW_DEFAULT_SECS
+            if args:
+                parsed = parse_window_secs(args[0])
+                if parsed is not None:
+                    window_secs = parsed
+            # 后台拉取后发送新卡片并撤回占位卡，不阻塞 WebSocket 心跳
+            return self._safe_logs_card(
+                command == "errors", is_admin, chat_id=chat_id,
+                window_secs=window_secs,
+            )
         is_super_admin = self.is_super_admin(open_id)
         if command == "permissions":
             if not is_super_admin:
@@ -1354,6 +1743,7 @@ class FeishuOpsBot:
         event = data.event
         open_id = str(event.operator.open_id or "")
         chat_id = str(event.context.open_chat_id or "")
+        message_id = str(event.context.open_message_id or "")
         value = dict(event.action.value or {})
         action = str(value.get("action") or "")
         is_admin = self.is_admin(open_id)
@@ -1368,11 +1758,35 @@ class FeishuOpsBot:
             )
         if action == "status":
             return self._response(self._safe_status_card(is_admin), "状态已刷新")
-        if action in {"logs", "errors"}:
-            limit = min(MAX_LOG_LINES, max(1, int(value.get("limit") or 30)))
-            return self._response(
-                self._safe_logs_card(limit, action == "errors", is_admin), "日志已刷新"
+        if action in {"logs", "errors", "logs_refresh", "logs_prev", "logs_next"}:
+            errors_only = action == "errors" or bool(value.get("errors_only"))
+            if action in {"logs", "errors", "logs_refresh"}:
+                # 窗口参数：从按钮 value 取，缺省用默认（近 5 分钟）
+                raw_window = value.get("window_secs")
+                try:
+                    window_secs = int(raw_window) if raw_window is not None else LOG_WINDOW_DEFAULT_SECS
+                except (TypeError, ValueError):
+                    window_secs = LOG_WINDOW_DEFAULT_SECS
+                # 飞书卡片回调有 3s 超时限制，journalctl 可能超时。
+                # 后台拉取，先发占位卡，worker 完成后另发新卡片并撤回占位卡。
+                # 正常时 card=None（只返回 toast）；重复提交时 card=「刷新中」。
+                card = self._queue_log_refresh(
+                    "chat_id",
+                    chat_id,
+                    errors_only,
+                    window_secs,
+                    is_admin,
+                )
+                return self._response(card, "日志已在后台刷新")
+            # 翻页：不重新拉 journalctl，只移动快照 cursor
+            direction = "prev" if action == "logs_prev" else "next"
+            card, moved = self._paginate_logs(
+                chat_id, errors_only, direction, is_admin
             )
+            if not moved:
+                toast = "已是最早一页" if direction == "prev" else "已是最新一页"
+                return self._response(card, toast)
+            return self._response(card)
         if not is_admin:
             return self._response(toast="该操作仅限管理员")
         if action == "permissions":
@@ -1591,10 +2005,18 @@ class FeishuOpsBot:
         if not self.is_admin(open_id):
             return
         key = str(event.event_key or "")
+        # 菜单事件是私聊推送，按 open_id 维度隔离日志快照
+        if key in {"ops_logs", "ops_errors"}:
+            self._safe_logs_card(
+                key == "ops_errors",
+                True,
+                chat_id=open_id,
+                window_secs=LOG_WINDOW_DEFAULT_SECS,
+                receive_id_type="open_id",
+            )
+            return
         cards = {
             "ops_status": lambda: self._safe_status_card(True),
-            "ops_logs": lambda: self._safe_logs_card(30, False, True),
-            "ops_errors": lambda: self._safe_logs_card(30, True, True),
             "ops_admin": lambda: admin_menu_card(
                 is_super_admin=self.is_super_admin(open_id)
             ),
@@ -1606,7 +2028,9 @@ class FeishuOpsBot:
         }
         factory = cards.get(key)
         if factory:
-            self._send_card("open_id", open_id, factory())
+            card = factory()
+            if card is not None:
+                self._send_card("open_id", open_id, card)
 
 
 def main() -> None:

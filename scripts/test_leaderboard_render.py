@@ -265,9 +265,12 @@ def _awmc_profile():
              "status": "error", "ref_id": "ref-002"},
         ],
         "recent_logs": [
-            {"delta": 5, "reason": "checkin", "created_at": 1754726400},
-            {"delta": -7, "reason": "query", "created_at": 1754720000},
-            {"delta": 2, "reason": "guess_reward", "created_at": 1754710000},
+            {
+                "delta": 5 if index % 3 == 0 else -1,
+                "reason": "checkin" if index % 3 == 0 else "query",
+                "created_at": 1754726400 - index * 600,
+            }
+            for index in range(20)
         ],
     }
 
@@ -678,6 +681,12 @@ def test_plate_progress(mods):
         plate_title="暁将", goal="达成率 ≥100%", diffs=done,
         completed=True, user_name="Losoy")
     im = _assert_png(bio, "牌子进度-完成", min_h=400)
+    plate_source = (ROOT / "libraries" / "maimaidx_plate_image.py").read_text(
+        encoding="utf-8"
+    )
+    assert "font=_font_bold(46)" in plate_source
+    assert "'🎉 所有曲目均已达成目标'" not in plate_source
+    assert "_draw_complete_mark" in plate_source
     print(f"  牌子进度(完成) {im.size} OK")
 
     bio = plate.render_plate_progress(

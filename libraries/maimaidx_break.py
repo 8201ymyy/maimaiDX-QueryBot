@@ -28,10 +28,15 @@ from .maimaidx_db import create_unified_connection
 from .maimaidx_error import BreakInsufficientError
 
 DEFAULT_CONFIG: Dict[str, str] = {
+    # BREAK 计费总开关：1=开启（默认）；0/false/off/关闭=停止所有功能扣费与余额拦截。
+    # 关闭后签到 / 转账 / 红包 / 管理员增减仍正常，仅 Bot 不再对功能使用收费。
+    'billing_enabled': '1',
     'checkin_base_min': '1',
     'checkin_base_max': '2',
     'query_cost': '1',
     'cache_query_cost': '1',
+    # 每次成功出图（含读缓存）额外收取的生成图片费用；0 = 关闭。
+    'image_render_cost': '1',
     'analysis_input_tokens_per_break': '4000',
     'analysis_output_tokens_per_break': '1000',
     'analysis_min_cost': '2',
@@ -59,6 +64,7 @@ DEFAULT_CONFIG: Dict[str, str] = {
     'upload_lx_cost': '2',
     'upload_all_cost': '3',
     'ticket_cost_per_multiplier': '10',
+    'ticket_status_cost': '1',
     'awmc_read_cost': '5',
     'awmc_status_cost': '2',
     'awmc_music_upsert_cost': '75',
@@ -76,6 +82,11 @@ DEFAULT_CONFIG: Dict[str, str] = {
     'red_packet_expire_minutes': '10',
     'red_packet_max_total': '10000',
     'red_packet_max_count': '100',
+    # 限时免费时段：free_window_enabled=1 开启；free_window_hours 如 '17,20'
+    # 表示每天 17:00~20:00 全功能免费（含查分/出图/锐评/上传等所有扣费点）。
+    # 格式异常或缺失时安全降级为「不免费」，绝不抛异常。
+    'free_window_enabled': '0',
+    'free_window_hours': '',
 }
 
 LEGACY_ECONOMY_DEFAULTS: Dict[str, str] = {
@@ -309,7 +320,19 @@ class ServiceChargeResult:
     charged: int
     free: bool
     balance: int
+    listed_cost: int = 0
     freedom: bool = False
+    freedom_remaining: float = 0.0
+    billing_disabled: bool = False
+    free_window: bool = False
+
+
+@dataclass(frozen=True)
+class AnalysisChargeReservation:
+    amount: int
+    freedom: bool = False
+    freedom_remaining: float = 0.0
+    free_window: bool = False
 
 
 @dataclass
@@ -460,10 +483,10 @@ def calculate_streak_bonus(streak: int, bonuses: list[int], growth: int) -> int:
 
 
 def calculate_luck_break(luck: int) -> tuple[int, int]:
-    """人品值按普通四舍五入取整到十位，再换算为 BREAK。"""
+    """人品值按普通四舍五入取整到十位，再 ÷20 换算为 BREAK（整体减半）。"""
     value = max(0, min(100, int(luck)))
     rounded = ((value + 5) // 10) * 10
-    return rounded, rounded // 10
+    return rounded, rounded // 20
 
 
 def calculate_red_packet_claim(remaining_amount: int, remaining_count: int) -> int:
@@ -557,6 +580,7 @@ class BreakDatabase:
         if self._conn._backend == 'sqlite':
             self._conn.executescript(_CREATE_SQL)
         self._ensure_config_primary_key_mysql()
+        self._repair_break_usage_schema_mysql()
         self._seed_config()
         self._prune_unbound_hash_users()
         self._prune_empty_users()
@@ -624,6 +648,121 @@ class BreakDatabase:
                 pass
             log.warning(
                 f'[BREAK] 修复 {table} 主键失败（已忽略）：'
+                f'{type(exc).__name__}: {exc}'
+            )
+
+    def _repair_break_usage_schema_mysql(self) -> None:
+        """修复旧 SQLite→MySQL 迁移丢失的约束与 NULL 计数。
+
+        旧迁移器没有识别 SQLite 的表级复合主键，导致
+        ``break_daily_usage(qqid, date)`` 没有唯一约束。随后每次
+        ``INSERT IGNORE`` 都会插入一条新行，而资料卡的普通 SELECT 又可能
+        读到最早的 0 行。同时，早期 ``break_users`` 数值列允许 NULL，
+        ``NULL + 1`` 永远仍是 NULL，累计查分/分析便一直显示 0。
+
+        日表的每次更新会作用于同一用户同一天的所有重复行，因此最早一行
+        保存了完整累计值；按列 MAX 合并可以无损恢复。用户累计计数再以合并
+        后的日表求和补齐，最后补上唯一键，迁移全程用 RENAME TABLE 原子切换。
+        """
+        if self._conn._backend != 'mysql':
+            return
+        prefix = getattr(self._conn, '_prefix', '') or ''
+        users = f'{prefix}break_users'
+        daily = f'{prefix}break_daily_usage'
+        raw = self._conn._conn
+        try:
+            with raw.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) AS cnt FROM ("
+                    "SELECT index_name, GROUP_CONCAT(column_name "
+                    "ORDER BY seq_in_index) AS cols "
+                    "FROM information_schema.statistics "
+                    "WHERE table_schema = DATABASE() AND table_name = %s "
+                    "AND non_unique = 0 GROUP BY index_name"
+                    ") AS indexes_found WHERE cols = 'qqid,date'",
+                    (daily,),
+                )
+                has_daily_key = int((cur.fetchone() or {}).get('cnt', 0) or 0) > 0
+
+                if not has_daily_key:
+                    repaired = f'{daily}__repair'
+                    old = f'{daily}__old'
+                    cur.execute(f"DROP TABLE IF EXISTS `{repaired}`")
+                    cur.execute(f"DROP TABLE IF EXISTS `{old}`")
+                    cur.execute(
+                        f"CREATE TABLE `{repaired}` ("
+                        "`qqid` BIGINT NOT NULL, `date` VARCHAR(32) NOT NULL, "
+                        "`free_used` BIGINT NOT NULL DEFAULT 0, "
+                        "`query_count` BIGINT NOT NULL DEFAULT 0, "
+                        "`analysis_count` BIGINT NOT NULL DEFAULT 0, "
+                        "`break_spent` BIGINT NOT NULL DEFAULT 0, "
+                        "`break_gained` BIGINT NOT NULL DEFAULT 0, "
+                        "PRIMARY KEY (`qqid`, `date`)"
+                        ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 "
+                        "COLLATE=utf8mb4_unicode_ci"
+                    )
+                    cur.execute(
+                        f"INSERT INTO `{repaired}` "
+                        "(`qqid`, `date`, `free_used`, `query_count`, "
+                        "`analysis_count`, `break_spent`, `break_gained`) "
+                        f"SELECT `qqid`, CAST(`date` AS CHAR(32)), "
+                        "MAX(COALESCE(`free_used`, 0)), "
+                        "MAX(COALESCE(`query_count`, 0)), "
+                        "MAX(COALESCE(`analysis_count`, 0)), "
+                        "MAX(COALESCE(`break_spent`, 0)), "
+                        "MAX(COALESCE(`break_gained`, 0)) "
+                        f"FROM `{daily}` WHERE `qqid` IS NOT NULL "
+                        "AND `date` IS NOT NULL GROUP BY `qqid`, CAST(`date` AS CHAR(32))"
+                    )
+                    cur.execute(f"SELECT COUNT(*) AS cnt FROM `{daily}`")
+                    before = int((cur.fetchone() or {}).get('cnt', 0) or 0)
+                    cur.execute(f"SELECT COUNT(*) AS cnt FROM `{repaired}`")
+                    after = int((cur.fetchone() or {}).get('cnt', 0) or 0)
+                    cur.execute(
+                        f"RENAME TABLE `{daily}` TO `{old}`, "
+                        f"`{repaired}` TO `{daily}`"
+                    )
+                    cur.execute(f"DROP TABLE `{old}`")
+                    log.info(
+                        f'[BREAK] 已修复 MySQL 日用量复合主键：'
+                        f'{before} 行合并为 {after} 行'
+                    )
+
+                # 从已经去重的每日统计恢复 NULL/偏小的历史累计。正常非 NULL
+                # 计数用 GREATEST 保留，避免任何旧日表缺失时倒退。
+                cur.execute(
+                    f"UPDATE `{users}` AS u LEFT JOIN ("
+                    "SELECT `qqid`, SUM(`query_count`) AS queries, "
+                    "SUM(`analysis_count`) AS analyses "
+                    f"FROM `{daily}` GROUP BY `qqid`"
+                    ") AS d ON d.qqid = u.qqid SET "
+                    "u.total_query_count = GREATEST("
+                    "COALESCE(u.total_query_count, 0), COALESCE(d.queries, 0)), "
+                    "u.total_analysis_count = GREATEST("
+                    "COALESCE(u.total_analysis_count, 0), COALESCE(d.analyses, 0)), "
+                    "u.balance = COALESCE(u.balance, 0), "
+                    "u.streak = COALESCE(u.streak, 0), "
+                    "u.created_at = COALESCE(u.created_at, u.updated_at, UNIX_TIMESTAMP()), "
+                    "u.updated_at = COALESCE(u.updated_at, u.created_at, UNIX_TIMESTAMP())"
+                )
+                cur.execute(
+                    f"ALTER TABLE `{users}` "
+                    "MODIFY `qqid` BIGINT NOT NULL, "
+                    "MODIFY `balance` BIGINT NOT NULL DEFAULT 0, "
+                    "MODIFY `streak` BIGINT NOT NULL DEFAULT 0, "
+                    "MODIFY `total_query_count` BIGINT NOT NULL DEFAULT 0, "
+                    "MODIFY `total_analysis_count` BIGINT NOT NULL DEFAULT 0, "
+                    "MODIFY `created_at` DOUBLE NOT NULL, "
+                    "MODIFY `updated_at` DOUBLE NOT NULL"
+                )
+            raw.commit()
+        except Exception as exc:
+            try:
+                raw.rollback()
+            except Exception:
+                pass
+            log.warning(
+                f'[BREAK] 修复 MySQL 使用统计失败（读取侧仍会聚合兜底）：'
                 f'{type(exc).__name__}: {exc}'
             )
 
@@ -915,6 +1054,11 @@ class BreakDatabase:
         )
         self._conn.commit()
 
+    def billing_enabled(self) -> bool:
+        """BREAK 功能计费总开关；关闭后所有功能扣费与余额拦截一律放行。"""
+        raw = str(self.get_config('billing_enabled', '1') or '1').strip().lower()
+        return raw not in {'0', 'false', 'no', 'off', '关闭', '停用'}
+
     def _ensure_user(self, qqid: int) -> None:
         with self._lock:
             exists = self._conn.execute(
@@ -992,7 +1136,7 @@ class BreakDatabase:
         if kind == 'query':
             self._conn.execute(
                 """UPDATE break_users SET
-                   total_query_count = total_query_count + 1,
+                   total_query_count = COALESCE(total_query_count, 0) + 1,
                    last_query_at = ?,
                    updated_at = ?
                    WHERE qqid = ?""",
@@ -1008,7 +1152,7 @@ class BreakDatabase:
         elif kind == 'analysis':
             self._conn.execute(
                 """UPDATE break_users SET
-                   total_analysis_count = total_analysis_count + 1,
+                   total_analysis_count = COALESCE(total_analysis_count, 0) + 1,
                    last_analysis_at = ?,
                    updated_at = ?
                    WHERE qqid = ?""",
@@ -1034,8 +1178,17 @@ class BreakDatabase:
     ) -> bool:
         if amount <= 0:
             return True
+        if not self.billing_enabled():
+            return True
         from .maimaidx_card import card_manager
         with self._lock:
+            if is_free_window_active():
+                self._append_log(
+                    qqid, 0, f'free_window_exempt:{reason}',
+                    meta={**(meta or {}), 'free_window': True, 'listed_cost': amount},
+                )
+                self._conn.commit()
+                return True
             if allow_freedom and card_manager.freedom_active(qqid):
                 self._append_log(
                     qqid, 0, f'freedom_exempt:{reason}',
@@ -1068,6 +1221,8 @@ class BreakDatabase:
         """原子预扣锐评额度；预扣暂不计入消费统计，等待成功结算或失败退款。"""
         amount = max(0, int(amount))
         if amount <= 0:
+            return True
+        if not self.billing_enabled():
             return True
         with self._lock:
             row = self._conn.execute(
@@ -1180,13 +1335,16 @@ class BreakDatabase:
         ).fetchone()
         return not row or int(row['free_used']) == 0
 
-    def _freedom_active(self, qqid: int) -> bool:
-        from .maimaidx_card import card_manager
-        return card_manager.freedom_active(qqid)
-
     def ensure_service_affordable(self, qqid: int, service: str, cost: int) -> None:
         """外部业务请求前检查；真正扣费必须在成功后调用 settle_service_success。"""
-        if self.service_is_free(qqid, service) or self._freedom_active(qqid):
+        if not self.billing_enabled():
+            return
+        if is_free_window_active():
+            return
+        if self.service_is_free(qqid, service):
+            return
+        from .maimaidx_card import card_manager
+        if card_manager.freedom_active(qqid):
             return
         balance = self.get_balance(qqid)
         if balance < max(0, int(cost)):
@@ -1202,19 +1360,33 @@ class BreakDatabase:
     ) -> ServiceChargeResult:
         """成功业务原子结算：DAILY_FREE_SERVICES 每日首次免费，其余每次按配置扣费。"""
         cost = max(0, int(cost))
+        if not self.billing_enabled():
+            return ServiceChargeResult(
+                service, 0, free=False, balance=self.get_balance(qqid),
+                listed_cost=cost, billing_disabled=True,
+            )
         today, now = self._today(), time.time()
         with self._lock:
-            row = self._conn.execute(
-                """SELECT free_used FROM break_service_daily
-                   WHERE qqid=? AND date=? AND service=?""",
-                (qqid, today, service),
-            ).fetchone()
-            free = (
-                service in DAILY_FREE_SERVICES
-                and (not row or int(row['free_used']) == 0)
-            )
-            freedom = bool(not free and self._freedom_active(qqid))
-            charged = 0 if free else cost
+            free_window = is_free_window_active()
+            free = False
+            freedom = False
+            freedom_remaining = 0.0
+            if not free_window:
+                row = self._conn.execute(
+                    """SELECT free_used FROM break_service_daily
+                       WHERE qqid=? AND date=? AND service=?""",
+                    (qqid, today, service),
+                ).fetchone()
+                free = (
+                    service in DAILY_FREE_SERVICES
+                    and (not row or int(row['free_used']) == 0)
+                )
+                if not free:
+                    from .maimaidx_card import card_manager
+                    f_active, f_remaining, _f_exp = card_manager.freedom_info(qqid, now=now)
+                    freedom = bool(f_active)
+                    freedom_remaining = f_remaining
+            charged = 0 if (free or free_window) else cost
             if freedom:
                 charged = 0
             balance = self.get_balance(qqid)
@@ -1248,10 +1420,17 @@ class BreakDatabase:
             detail.update({'service': service, 'free': free, 'listed_cost': cost})
             if freedom:
                 detail['freedom'] = True
+            if free_window:
+                detail['free_window'] = True
             self._append_log(qqid, -charged, f'service:{service}', meta=detail)
             self._conn.commit()
             balance -= charged
-        return ServiceChargeResult(service, charged, free, balance, freedom=freedom)
+        return ServiceChargeResult(
+            service, charged, free, balance,
+            listed_cost=cost,
+            freedom=freedom, freedom_remaining=freedom_remaining,
+            free_window=free_window,
+        )
 
     def transfer(self, sender: int, recipient: int, amount: int) -> TransferResult:
         amount = int(amount)
@@ -1970,16 +2149,44 @@ class BreakDatabase:
 
     def get_user_row(self, qqid: int) -> dict:
         row = self._conn.execute('SELECT * FROM break_users WHERE qqid = ?', (qqid,)).fetchone()
-        return dict(row) if row else {}
+        result = dict(row) if row else {}
+        if result:
+            # MySQL 启动迁移若因临时 DDL 权限/锁失败，仍从每日统计恢复展示。
+            # 这里始终取较大值，也覆盖旧 NULL 在首次新调用后变成 1、但历史
+            # 日统计其实更大的情况。
+            totals = self._conn.execute(
+                """SELECT COALESCE(SUM(query_count), 0) AS total_query_count,
+                          COALESCE(SUM(analysis_count), 0) AS total_analysis_count
+                   FROM (
+                       SELECT MAX(COALESCE(query_count, 0)) AS query_count,
+                              MAX(COALESCE(analysis_count, 0)) AS analysis_count
+                       FROM break_daily_usage
+                       WHERE qqid = ? GROUP BY date
+                   ) AS daily_totals""",
+                (qqid,),
+            ).fetchone()
+            totals = dict(totals) if totals else {}
+            for key in ('total_query_count', 'total_analysis_count'):
+                result[key] = max(
+                    int(result.get(key) or 0), int(totals.get(key) or 0)
+                )
+        return result
 
     def get_daily_row(self, qqid: int) -> dict:
         row = self._conn.execute(
-            'SELECT * FROM break_daily_usage WHERE qqid = ? AND date = ?',
+            """SELECT qqid, date,
+                      MAX(COALESCE(free_used, 0)) AS free_used,
+                      MAX(COALESCE(query_count, 0)) AS query_count,
+                      MAX(COALESCE(analysis_count, 0)) AS analysis_count,
+                      MAX(COALESCE(break_spent, 0)) AS break_spent,
+                      MAX(COALESCE(break_gained, 0)) AS break_gained
+               FROM break_daily_usage WHERE qqid = ? AND date = ?
+               GROUP BY qqid, date""",
             (qqid, self._today()),
         ).fetchone()
         return dict(row) if row else {}
 
-    def get_recent_logs(self, qqid: int, limit: int = 5) -> List[BreakLogEntry]:
+    def get_recent_logs(self, qqid: int, limit: int = 20) -> List[BreakLogEntry]:
         rows = self._conn.execute(
             'SELECT delta, reason, meta, created_at FROM break_log WHERE qqid = ? '
             'ORDER BY created_at DESC LIMIT ?',
@@ -1994,6 +2201,73 @@ class BreakDatabase:
             )
             for r in rows
         ]
+
+    def get_freedom_savings_total(self, qqid: int) -> int:
+        """累计 FREEDOM 历史免单金额；旧版未记录 listed_cost 的流水不计。"""
+        rows = self._conn.execute(
+            "SELECT meta FROM break_log WHERE qqid = ? AND meta IS NOT NULL",
+            (qqid,),
+        ).fetchall()
+        total = 0
+        for row in rows:
+            try:
+                meta = json.loads(row['meta'] or '{}')
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(meta, dict) or not meta.get('freedom'):
+                continue
+            try:
+                total += max(0, int(meta.get('listed_cost') or 0))
+            except (TypeError, ValueError):
+                continue
+        return total
+
+    def record_freedom_exemption(
+        self,
+        qqid: int,
+        reason: str,
+        listed_cost: int,
+        *,
+        meta: Optional[dict] = None,
+    ) -> int:
+        """记录一次 FREEDOM 免单并返回包含本次在内的累计节省。"""
+        cost = max(0, int(listed_cost))
+        with self._lock:
+            self._append_log(
+                qqid,
+                0,
+                f'freedom_exempt:{reason}',
+                meta={
+                    **(meta or {}),
+                    'freedom': True,
+                    'listed_cost': cost,
+                },
+            )
+            self._conn.commit()
+            return self.get_freedom_savings_total(qqid)
+
+    def record_free_window_exemption(
+        self,
+        qqid: int,
+        reason: str,
+        listed_cost: int,
+        *,
+        meta: Optional[dict] = None,
+    ) -> None:
+        """记录一次限时免费时段免单（delta=0，不扣余额）。"""
+        cost = max(0, int(listed_cost))
+        with self._lock:
+            self._append_log(
+                qqid,
+                0,
+                f'free_window_exempt:{reason}',
+                meta={
+                    **(meta or {}),
+                    'free_window': True,
+                    'listed_cost': cost,
+                },
+            )
+            self._conn.commit()
 
     def list_users(self, *, limit: int = 100, offset: int = 0, search: str = '') -> List[dict]:
         clauses, params = [], []
@@ -2611,6 +2885,7 @@ class _BreakChargeSession:
     spent: int = 0
     used_free: bool = False
     balance: int = 0
+    extra_lines: List[str] = field(default_factory=list)
 
 
 _billing_qqid: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar(
@@ -2656,9 +2931,15 @@ def normalize_billing_qqid(qqid: Optional[int | str]) -> Optional[int]:
 
 def charge_session_extra(qqid: Optional[int], cost: int, service: str) -> bool:
     """在 break_billing 上下文内额外扣除功能费；成功返回 True。"""
-    if not qqid or cost <= 0 or is_superuser_exempt(qqid):
+    if not qqid or cost <= 0 or is_superuser_exempt(qqid) or not break_db.billing_enabled():
         return True
     session = _charge_session.get()
+    if is_free_window_active():
+        break_db.record_usage(qqid, service, break_delta=0)
+        break_db.record_free_window_exemption(qqid, service, cost, meta={'kind': service})
+        if session:
+            session.balance = break_db.get_balance(qqid)
+        return True
     if break_db.is_daily_free_available(qqid):
         break_db.mark_daily_free_used(qqid)
         break_db.record_usage(qqid, service, break_delta=0)
@@ -2677,7 +2958,7 @@ def charge_session_extra(qqid: Optional[int], cost: int, service: str) -> bool:
 
 def settle_feature_if_uncharged(qqid: Optional[int], service: str = 'search') -> None:
     """本地功能（谱面详情等）成功后：若本会话尚未因 API/缓存扣过，则按 query_cost 结算（享每日首免）。"""
-    if not qqid or is_superuser_exempt(qqid):
+    if not qqid or is_superuser_exempt(qqid) or not break_db.billing_enabled():
         return
     session = _charge_session.get()
     if session and (session.spent > 0 or session.used_free):
@@ -2687,6 +2968,69 @@ def settle_feature_if_uncharged(qqid: Optional[int], service: str = 'search') ->
         return
     if not charge_session_extra(qqid, cost, service):
         raise BreakInsufficientError(cost, break_db.get_balance(qqid), qqid=qqid)
+
+
+def ensure_image_render_affordable(qqid: Optional[int]) -> None:
+    """出图前余额检查：生成图片每次都收费（含读缓存），FREEDOM 可免。"""
+    if not qqid or is_superuser_exempt(qqid) or not break_db.billing_enabled():
+        return
+    cost = image_render_cost()
+    if cost <= 0:
+        return
+    if is_free_window_active():
+        return
+    from .maimaidx_card import card_manager
+    if card_manager.freedom_active(qqid):
+        return
+    balance = break_db.get_balance(qqid)
+    if balance < cost:
+        raise BreakInsufficientError(cost, balance, qqid=qqid)
+
+
+def settle_image_render(qqid: Optional[int]) -> Optional[str]:
+    """成功出图后结算生成图片费用；FREEDOM 时返回可展示的 footer。"""
+    if not qqid or is_superuser_exempt(qqid) or not break_db.billing_enabled():
+        return None
+    cost = image_render_cost()
+    if cost <= 0:
+        return None
+    from .maimaidx_card import card_manager
+    session = _charge_session.get()
+    f_active, f_remaining, _f_exp = card_manager.freedom_info(qqid)
+    if f_active:
+        break_db.record_usage(qqid, 'image_render', break_delta=0)
+        total_saved = break_db.record_freedom_exemption(
+            qqid,
+            'image_render',
+            cost,
+            meta={'kind': 'image_render'},
+        )
+        line = format_freedom_exemption(
+            qqid,
+            '生成图片',
+            cost,
+            f_remaining,
+            total_saved=total_saved,
+        )
+        if session:
+            session.extra_lines.append(line)
+        return line
+    if is_free_window_active():
+        break_db.record_usage(qqid, 'image_render', break_delta=0)
+        break_db.record_free_window_exemption(
+            qqid, 'image_render', cost, meta={'kind': 'image_render'},
+        )
+        line = format_free_window_exemption(qqid, '生成图片', cost)
+        if session:
+            session.extra_lines.append(line)
+        return line
+    if not break_db.try_consume(qqid, cost, 'image_render', meta={'kind': 'image_render'}, allow_freedom=False):
+        raise BreakInsufficientError(cost, break_db.get_balance(qqid), qqid=qqid)
+    break_db.record_usage(qqid, 'image_render', break_delta=-cost)
+    if session:
+        session.spent += cost
+        session.balance = break_db.get_balance(qqid)
+    return None
 
 
 @asynccontextmanager
@@ -2707,12 +3051,15 @@ async def break_billing(qqid: Optional[int]):
         yield
     finally:
         session = _charge_session.get()
-        if session and (session.spent > 0 or session.used_free):
-            if session.spent == 0:
+        if session and (session.spent > 0 or session.used_free or session.extra_lines):
+            lines: List[str] = []
+            if session.used_free and session.spent == 0:
                 lines = [f'💳 今日首次查分免费 · 余额 {session.balance} BREAK']
-            else:
+            elif session.spent > 0:
                 hint = '（含今日免费）' if session.used_free else ''
                 lines = [f'💳 消耗 {session.spent} BREAK{hint} · 余额 {session.balance} BREAK']
+            for extra in session.extra_lines:
+                lines.append(extra)
             _pending_charge_footer.set(lines)
         _billing_qqid.reset(t1)
         _charge_session.reset(t2)
@@ -2722,6 +3069,11 @@ def take_break_charge_footer() -> List[str]:
     lines = _pending_charge_footer.get() or []
     _pending_charge_footer.set(None)
     return lines
+
+
+def replace_break_charge_footer(lines: List[str]) -> None:
+    """替换本次指令待展示的计费说明，用于合并多项成功扣费。"""
+    _pending_charge_footer.set(list(lines) or None)
 
 
 def format_break_insufficient_message(
@@ -2749,8 +3101,8 @@ def _config_int(key: str, default: int) -> int:
 
 
 def is_superuser_exempt(qqid: int) -> bool:
-    from .maimaidx_bot_admin import is_plugin_admin
-    return is_plugin_admin(qqid)
+    # 管理员不再免费使用功能；唯一的计费豁免来源是 FREEDOM 卡。
+    return False
 
 
 def query_cost() -> int:
@@ -2759,6 +3111,36 @@ def query_cost() -> int:
 
 def cache_query_cost() -> int:
     return _config_int('cache_query_cost', 1)
+
+
+def image_render_cost() -> int:
+    """成功出图（含读缓存）的生成图片费用；0 表示关闭。"""
+    return _config_int('image_render_cost', 1)
+
+
+def format_freedom_exemption(
+    qqid: int,
+    label: str,
+    saved: int,
+    remaining: float,
+    *,
+    total_saved: Optional[int] = None,
+) -> str:
+    """统一 FREEDOM 免单文案：本次金额、剩余时长与累计节省。"""
+    from .maimaidx_card import format_duration
+
+    if total_saved is None:
+        total_saved = break_db.get_freedom_savings_total(qqid)
+    return (
+        f'🛡️ {label} FREEDOM 减免了 {max(0, int(saved))} BREAK'
+        f'（剩余 {format_duration(max(0.0, float(remaining)))}，'
+        f'一共省下了 {max(0, int(total_saved))} BREAK）'
+    )
+
+
+def format_free_window_exemption(qqid: int, label: str, saved: int) -> str:
+    """限时免费时段免单文案。"""
+    return f'🕐 {label} 限时免费时段减免了 {max(0, int(saved))} BREAK'
 
 
 _ANALYSIS_PEAK_WINDOWS_UTC8 = (
@@ -2779,6 +3161,37 @@ def is_analysis_peak_hour() -> bool:
         if start <= minutes < end:
             return True
     return False
+
+
+def is_free_window_active(*, now: Optional[float] = None) -> bool:
+    """当前是否处于限时免费时段（UTC+8）。
+
+    配置：break_config 的 free_window_enabled（1=开启）+ free_window_hours
+    （如 '17,20' 表示每天 17:00~20:00 全功能免费）。
+    任何配置缺失/格式异常均安全降级为「不免费」，绝不抛异常。
+    """
+    raw_en = str(break_db.get_config('free_window_enabled', '0') or '0').strip().lower()
+    if raw_en not in {'1', 'true', 'yes', 'on', '开', '开启'}:
+        return False
+    raw_hours = str(break_db.get_config('free_window_hours', '') or '').strip()
+    if not raw_hours:
+        return False
+    parts = [p.strip() for p in raw_hours.split(',') if p.strip()]
+    if len(parts) != 2:
+        return False
+    try:
+        start = int(parts[0])
+        end = int(parts[1])
+    except (TypeError, ValueError):
+        return False
+    if not (0 <= start <= 23 and 1 <= end <= 24):
+        return False
+    if start >= end:
+        return False
+    from datetime import timezone
+    ts = now if now is not None else time.time()
+    dt = datetime.fromtimestamp(ts, tz=timezone(timedelta(hours=8)))
+    return start <= dt.hour < end
 
 
 def analysis_base_cost() -> int:
@@ -2866,15 +3279,25 @@ def format_analysis_pricing_help() -> str:
         f'· 分析b50 / 锐评一下 — 按实际 Token 计费：每 {input_rate:,} 输入 Token '
         f'+ 每 {output_rate:,} 输出 Token 各计 1 BREAK，合计向上取整；'
         f'基础价 ×{multiplier}，最低 {minimum * multiplier}、最高 {maximum * multiplier} BREAK；'
-        f'usage 缺失时 {fallback_base * multiplier} BREAK。调用前预扣 {precharge} BREAK，'
+        f'usage 缺失时 {fallback_base * multiplier} BREAK。调用前预扣 {precharge} BREAK'
+        '（FREEDOM 生效时不预扣），'
         '成功后按实际用量多退少补，失败全额退回\n'
     )
 
 
-def reserve_analysis_charge(qqid: int) -> int:
-    """调用模型前预扣固定额度；余额不足时不发起锐评。"""
+def reserve_analysis_charge(qqid: int) -> AnalysisChargeReservation:
+    """调用模型前预扣固定额度；FREEDOM 生效时仅保存免单快照。"""
     if is_superuser_exempt(qqid):
-        return 0
+        return AnalysisChargeReservation(0)
+    if not break_db.billing_enabled():
+        return AnalysisChargeReservation(0)
+    if is_free_window_active():
+        return AnalysisChargeReservation(0, free_window=True)
+    from .maimaidx_card import card_manager
+
+    freedom, remaining, _expires_at = card_manager.freedom_info(qqid)
+    if freedom:
+        return AnalysisChargeReservation(0, freedom=True, freedom_remaining=remaining)
     reserved = analysis_precharge_cost()
     if not break_db.try_reserve_analysis(
         qqid,
@@ -2882,23 +3305,26 @@ def reserve_analysis_charge(qqid: int) -> int:
         meta={'kind': 'llm', 'stage': 'precharge'},
     ):
         raise BreakInsufficientError(reserved, break_db.get_balance(qqid), qqid=qqid)
-    return reserved
+    return AnalysisChargeReservation(reserved)
 
 
-def refund_analysis_charge(qqid: int, reserved: int, *, reason: str) -> int:
+def refund_analysis_charge(qqid: int, reserved: Any, *, reason: str) -> int:
     """模型或制图失败时退回尚未结算的预扣额度。"""
-    if is_superuser_exempt(qqid) or reserved <= 0:
+    amount = max(0, int(getattr(reserved, 'amount', reserved)))
+    if is_superuser_exempt(qqid) or amount <= 0 or not break_db.billing_enabled():
         return break_db.get_balance(qqid)
     return break_db.refund_analysis_reservation(
         qqid,
-        reserved,
+        amount,
         meta={'kind': 'llm', 'stage': 'refund', 'reason': str(reason)[:120]},
     )
 
 
 def ensure_query_affordable(qqid: Optional[int]) -> None:
     """查分器/落雪成绩 API 即将发起前：余额或免费额度检查。"""
-    if not qqid or is_superuser_exempt(qqid):
+    if not qqid or is_superuser_exempt(qqid) or not break_db.billing_enabled():
+        return
+    if is_free_window_active():
         return
     cost = query_cost()
     balance = break_db.get_balance(qqid)
@@ -2910,10 +3336,16 @@ def ensure_query_affordable(qqid: Optional[int]) -> None:
 
 def settle_prober_fetch(qqid: Optional[int]) -> None:
     """单次查分器/落雪成绩 API 成功后结算（免费额度或扣 BREAK）。"""
-    if not qqid or is_superuser_exempt(qqid):
+    if not qqid or is_superuser_exempt(qqid) or not break_db.billing_enabled():
         return
     session = _charge_session.get()
     cost = query_cost()
+    if is_free_window_active():
+        break_db.record_usage(qqid, 'query', break_delta=0)
+        break_db.record_free_window_exemption(qqid, 'query', cost, meta={'kind': 'prober_api'})
+        if session:
+            session.balance = break_db.get_balance(qqid)
+        return
     if break_db.is_daily_free_available(qqid):
         break_db.mark_daily_free_used(qqid)
         break_db.record_usage(qqid, 'query', break_delta=0)
@@ -2933,11 +3365,17 @@ def settle_prober_fetch(qqid: Optional[int]) -> None:
 
 def settle_cache_hit(qqid: Optional[int]) -> None:
     """本地缓存命中后结算：检查免费额度或扣 BREAK。"""
-    if not qqid or is_superuser_exempt(qqid):
+    if not qqid or is_superuser_exempt(qqid) or not break_db.billing_enabled():
         return
     session = _charge_session.get()
     cost = cache_query_cost()
     if cost <= 0:
+        return
+    if is_free_window_active():
+        break_db.record_usage(qqid, 'query', break_delta=0)
+        break_db.record_free_window_exemption(qqid, 'query', cost, meta={'kind': 'cache_hit'})
+        if session:
+            session.balance = break_db.get_balance(qqid)
         return
     if break_db.is_daily_free_available(qqid):
         break_db.mark_daily_free_used(qqid)
@@ -2960,7 +3398,7 @@ def settle_query_api_charge(qqid: Optional[int]) -> None:
     if get_billing_qqid() is not None:
         settle_prober_fetch(qqid)
         return
-    if not qqid or is_superuser_exempt(qqid):
+    if not qqid or is_superuser_exempt(qqid) or not break_db.billing_enabled():
         return
     from .maimaidx_player_cache import peek_fetch_meta
 
@@ -2968,6 +3406,10 @@ def settle_query_api_charge(qqid: Optional[int]) -> None:
     if meta is None or meta.origin != 'api':
         return
     cost = query_cost()
+    if is_free_window_active():
+        break_db.record_usage(qqid, 'query', break_delta=0)
+        break_db.record_free_window_exemption(qqid, 'query', cost, meta={'kind': 'prober_api'})
+        return
     if break_db.is_daily_free_available(qqid):
         break_db.mark_daily_free_used(qqid)
         break_db.record_usage(qqid, 'query', break_delta=0)
@@ -2981,12 +3423,18 @@ def settle_analysis_charge(
     qqid: int,
     cost: int,
     *,
-    reserved: int = 0,
+    reserved: Any = 0,
     token_usage: Optional[dict] = None,
 ) -> int:
     cost = max(0, int(cost))
+    reserved_amount = max(0, int(getattr(reserved, 'amount', reserved)))
+    freedom = bool(getattr(reserved, 'freedom', False))
+    free_window = bool(getattr(reserved, 'free_window', False))
     usage = dict(token_usage or {})
     if is_superuser_exempt(qqid):
+        break_db.record_usage(qqid, 'analysis', break_delta=0)
+        return 0
+    if not break_db.billing_enabled():
         break_db.record_usage(qqid, 'analysis', break_delta=0)
         return 0
     meta = {
@@ -2995,11 +3443,24 @@ def settle_analysis_charge(
         'price_multiplier': analysis_price_multiplier(),
         **usage,
     }
-    if reserved > 0:
+    if freedom:
+        break_db.record_usage(qqid, 'analysis', break_delta=0)
+        break_db.record_freedom_exemption(
+            qqid,
+            'b50_analysis',
+            cost,
+            meta=meta,
+        )
+        return 0
+    if free_window:
+        break_db.record_usage(qqid, 'analysis', break_delta=0)
+        break_db.record_free_window_exemption(qqid, 'b50_analysis', cost, meta=meta)
+        return 0
+    if reserved_amount > 0:
         balance = break_db.settle_analysis_reservation(
             qqid,
             cost,
-            reserved,
+            reserved_amount,
             meta=meta,
         )
     else:
@@ -3008,7 +3469,8 @@ def settle_analysis_charge(
         break_db.record_usage(qqid, 'analysis', break_delta=-cost)
     if balance < 0:
         log.info(
-            f'[BREAK] qq={qqid} 锐评多退少补 cost={cost} reserved={reserved} balance={balance}'
+            f'[BREAK] qq={qqid} 锐评多退少补 cost={cost} '
+            f'reserved={reserved_amount} balance={balance}'
         )
     return cost
 
@@ -3062,7 +3524,7 @@ def get_account_profile(qqid: int) -> AccountProfile:
         account_operation_counts=account_usage['operations'],
         account_ticket_stats=account_usage.get('ticket') or {},
         recent_account_logs=account_usage['recent'],
-        recent_logs=break_db.get_recent_logs(qqid, 5),
+        recent_logs=break_db.get_recent_logs(qqid, 20),
     )
 
 
@@ -3163,15 +3625,15 @@ def format_account_profile_sections(
     ]
     recent_lines: List[str] = []
     if profile.recent_account_logs:
-        recent_lines.append('🧾 最近账号功能记录（最多 10 条）')
-        for entry in profile.recent_account_logs:
+        recent_lines.append('🧾 最近账号功能记录（最多 5 条）')
+        for entry in profile.recent_account_logs[:5]:
             ts = datetime.fromtimestamp(float(entry['created_at'])).strftime('%m-%d %H:%M')
             status = '成功' if entry['status'] == 'success' else '失败'
             label = operation_labels.get(str(entry['operation']), str(entry['operation']))
             recent_lines.append(f'  · {ts}  {label} · {status} · {entry["ref_id"]}')
     if profile.recent_logs:
         recent_lines.append('')
-        recent_lines.append('📝 最近 BREAK 记录（最多 5 条）')
+        recent_lines.append('📝 最近 BREAK 记录（最多 20 条）')
         reason_map = {
             'query': '查分',
             'checkin': '签到',
